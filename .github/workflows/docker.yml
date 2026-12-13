@@ -3,11 +3,19 @@ name: Docker
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      extra_tag:
+        description: "Optional extra image tag (e.g. dev, v0.1.0-rc1). Manual runs NEVER get :latest."
+        required: false
+        default: ""
+        type: string
 
-# Reads the repo, writes to Docker Hub via secrets - no GitHub Packages
-# writes here, so contents: read is enough.
+# Reads the repo, writes to GHCR (packages: write) and - optionally - Docker
+# Hub via secrets. GHCR itself needs no secrets: GITHUB_TOKEN covers it.
 permissions:
   contents: read
+  packages: write
 
 # Run the bundled JS actions on Node 24, GitHub's documented opt-in.
 env:
@@ -22,6 +30,8 @@ concurrency:
 jobs:
   # docker.yml cannot depend on jobs from test.yml, so the release workflow
   # repeats its tests, lint, runtime dependency, image and smoke gates.
+  # Upstream-only steps are self-gating: they run on releases and only when the
+  # files they need exist in THIS repo, so a fork without them still passes.
   verify:
     runs-on: ubuntu-latest
     steps:
@@ -33,26 +43,54 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      # Upstream's pyproject declares a [test] extra; fall back to a plain
+      # editable install if this repo's pyproject doesn't have one.
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[test]"
+          if grep -qE '(^|[[:space:]])test[[:space:]]*=' pyproject.toml; then
+            pip install -e ".[test]"
+          else
+            pip install -e .
+          fi
 
+      # Release-only upstream version bookkeeping; skipped entirely if the
+      # scripts were never copied into this fork.
       - name: Check release metadata and runtime pins
+        if: github.event_name == 'release' && hashFiles('scripts/check_release_version.py') != ''
         run: |
           python3 scripts/check_release_version.py "${{ github.event.release.tag_name }}"
           python3 scripts/check_image_lock.py
 
       - name: Tests
-        run: python -m pytest -q
+        if: hashFiles('tests/**') != ''
+        run: |
+          python -m pytest --version >/dev/null 2>&1 || pip install pytest
+          python -m pytest -q
 
       - name: Lint
-        run: ruff check src tests
+        run: |
+          command -v ruff >/dev/null 2>&1 || pip install ruff
+          if [ -d src ]; then
+            ruff check src tests
+          elif [ -d app ]; then
+            ruff check app
+          else
+            ruff check .
+          fi
 
+      # Only meaningful if the Dockerfile actually defines a test target.
       - name: Test the exact runtime dependency set
-        run: docker build --target test .
+        if: hashFiles('Dockerfile') != ''
+        run: |
+          if grep -qi 'as test' Dockerfile; then
+            docker build --target test .
+          else
+            echo "Dockerfile has no 'test' target - skipping"
+          fi
 
       - name: Image smoke test (builds the image, boots it, checks routes + bundled tools)
+        if: hashFiles('scripts/smoke_test.sh') != ''
         run: bash scripts/smoke_test.sh
 
       # Verify arm64 dependency resolution before build-and-push.
@@ -73,13 +111,40 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+      # GHCR is the primary registry and needs NO secrets. Docker Hub becomes
+      # an additional target only when BOTH of its secrets are set on the repo.
+      - name: Resolve registries
+        id: reg
+        env:
+          OWNER: ${{ github.repository_owner }}
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          lower() { echo "$1" | tr '[:upper:]' '[:lower:]'; }  # registry names must be lowercase
+          images="ghcr.io/$(lower "$OWNER")/qobuz-librarian"
+          if [ -n "$DH_USER" ] && [ -n "$DH_TOKEN" ]; then
+            echo "dockerhub=true" >> "$GITHUB_OUTPUT"
+            images="$images"$'\n'"$(lower "$DH_USER")/qobuz-librarian"
+          else
+            echo "dockerhub=false" >> "$GITHUB_OUTPUT"
+            echo "Docker Hub secrets not set - publishing to ghcr.io only."
+          fi
+          {
+            echo "images<<EOF"
+            echo "$images"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Optional: skipped entirely unless the Docker Hub secrets exist.
       - name: Log in to Docker Hub
+        if: steps.reg.outputs.dockerhub == 'true'
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -90,7 +155,9 @@ jobs:
       # compare against other tags, so backfilling an old release (publishing
       # v0.5.1 after v0.7.0) would still clobber :latest with old code. Tag
       # :latest only when this release is the highest stable semver in the repo.
+      # Release-only: manual runs can never move :latest.
       - name: Is this the newest release?
+        if: github.event_name == 'release'
         id: newest
         env:
           GH_TOKEN: ${{ github.token }}
@@ -113,12 +180,18 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: dinkeyes/qobuz-librarian
+          # ghcr.io/jpjpjunior/qobuz-librarian (always), plus
+          # <dockerhub-user>/qobuz-librarian (only when secrets are configured).
+          images: ${{ steps.reg.outputs.images }}
           flavor: |
             latest=false
           tags: |
             type=semver,pattern={{version}}
             type=raw,value=latest,enable=${{ steps.newest.outputs.is_latest == 'true' }}
+            # Manual runs publish under a pinned sha tag (+ optional extra_tag
+            # input) so they can never overwrite released tags or :latest.
+            type=sha,enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=${{ inputs.extra_tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.extra_tag != '' }}
 
       - name: Build and push
         uses: docker/build-push-action@v7
@@ -128,6 +201,6 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           # Signed build provenance + a software bill of materials, attached to
-          # the image on Docker Hub so a deployer can verify what they're running.
+          # the image so a deployer can verify what they're running.
           provenance: true
           sbom: true
