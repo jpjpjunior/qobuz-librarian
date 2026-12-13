@@ -7,7 +7,7 @@ FROM python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916
 # git: for the pinned streamrip install (git+https). build-essential: some
 # transitive deps compile C extensions if no wheel is available. nodejs/npm:
 # Tailwind CLI for the production CSS bundle.
-RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         git \
         build-essential \
@@ -81,7 +81,7 @@ LABEL com.qobuzlibrarian.app-code-license="MIT"
 # libchromaprint-tools: fpcalc, for the optional beets `chroma` (AcoustID)
 # plugin used to identify untagged files. curl: POST_JOB_HOOK one-liners
 # (ntfy, Discord, …) run inside this container, so it has to be here.
-RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ffmpeg \
         flac \

@@ -93,23 +93,30 @@ jobs:
         if: hashFiles('scripts/smoke_test.sh') != ''
         run: bash scripts/smoke_test.sh
 
-      # Verify arm64 dependency resolution before build-and-push.
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+  # Native per-architecture builds - no QEMU emulation, so the apt layer that
+  # kept dying with exit code 255 runs on real hardware on both platforms.
+  build:
+    runs-on: ${{ matrix.runner }}
+    needs: [verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Prepare artifact name
+        env:
+          PLATFORM_PAIR: ${{ matrix.platform }}
+        run: echo "PLATFORM_PAIR=${PLATFORM_PAIR//\//-}" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@v7
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v4
-
-      - name: Cross-build the arm64 image
-        run: docker buildx build --platform linux/arm64 .
-
-  build-and-push:
-    runs-on: ubuntu-latest
-    needs: [verify]
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
 
       # GHCR is the primary registry and needs NO secrets. Docker Hub becomes
       # an additional target only when BOTH of its secrets are set on the repo.
@@ -121,10 +128,99 @@ jobs:
           DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           lower() { echo "$1" | tr '[:upper:]' '[:lower:]'; }  # registry names must be lowercase
+          echo "ghcr_image=ghcr.io/$(lower "$OWNER")/qobuz-librarian" >> "$GITHUB_OUTPUT"
+          if [ -n "$DH_USER" ] && [ -n "$DH_TOKEN" ]; then
+            echo "dockerhub=true" >> "$GITHUB_OUTPUT"
+            echo "dh_image=$(lower "$DH_USER")/qobuz-librarian" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerhub=false" >> "$GITHUB_OUTPUT"
+            echo "Docker Hub secrets not set - publishing to ghcr.io only."
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: steps.reg.outputs.dockerhub == 'true'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Push per-arch images by digest (untagged); the merge job stitches them
+      # into one tagged multi-arch manifest per registry. The Docker Hub push
+      # reuses the local buildx layer cache, so it costs seconds, not minutes.
+      - name: Build and push by digest (GHCR)
+        id: build_ghcr
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.reg.outputs.ghcr_image }},push-by-digest=true,name-canonical=true,push=true
+          provenance: true
+          sbom: true
+
+      - name: Build and push by digest (Docker Hub)
+        if: steps.reg.outputs.dockerhub == 'true'
+        id: build_dh
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.reg.outputs.dh_image }},push-by-digest=true,name-canonical=true,push=true
+          provenance: true
+          sbom: true
+
+      - name: Export digests
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests/ghcr" "$RUNNER_TEMP/digests/dockerhub"
+          ghcr_digest="${{ steps.build_ghcr.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/ghcr/${ghcr_digest#sha256:}"
+          if [ "${{ steps.reg.outputs.dockerhub }}" = 'true' ]; then
+            dh_digest="${{ steps.build_dh.outputs.digest }}"
+            touch "$RUNNER_TEMP/digests/dockerhub/${dh_digest#sha256:}"
+          fi
+
+      - name: Upload GHCR digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-ghcr-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/ghcr/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload Docker Hub digest
+        if: steps.reg.outputs.dockerhub == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-dockerhub-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/dockerhub/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Stitch the per-arch digests into one tagged multi-arch manifest per registry.
+  merge:
+    runs-on: ubuntu-latest
+    needs: [build]
+    steps:
+      - name: Resolve registries
+        id: reg
+        env:
+          OWNER: ${{ github.repository_owner }}
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          lower() { echo "$1" | tr '[:upper:]' '[:lower:]'; }  # registry names must be lowercase
           images="ghcr.io/$(lower "$OWNER")/qobuz-librarian"
+          echo "ghcr_image=$images" >> "$GITHUB_OUTPUT"
           if [ -n "$DH_USER" ] && [ -n "$DH_TOKEN" ]; then
             echo "dockerhub=true" >> "$GITHUB_OUTPUT"
             images="$images"$'\n'"$(lower "$DH_USER")/qobuz-librarian"
+            echo "dh_image=$(lower "$DH_USER")/qobuz-librarian" >> "$GITHUB_OUTPUT"
           else
             echo "dockerhub=false" >> "$GITHUB_OUTPUT"
             echo "Docker Hub secrets not set - publishing to ghcr.io only."
@@ -135,6 +231,24 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Download GHCR digests
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests/ghcr
+          pattern: digests-ghcr-*
+          merge-multiple: true
+
+      - name: Download Docker Hub digests
+        if: steps.reg.outputs.dockerhub == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests/dockerhub
+          pattern: digests-dockerhub-*
+          merge-multiple: true
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
       - name: Log in to GHCR
         uses: docker/login-action@v4
         with:
@@ -142,7 +256,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Optional: skipped entirely unless the Docker Hub secrets exist.
       - name: Log in to Docker Hub
         if: steps.reg.outputs.dockerhub == 'true'
         uses: docker/login-action@v4
@@ -180,8 +293,6 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          # ghcr.io/jpjpjunior/qobuz-librarian (always), plus
-          # <dockerhub-user>/qobuz-librarian (only when secrets are configured).
           images: ${{ steps.reg.outputs.images }}
           flavor: |
             latest=false
@@ -193,14 +304,30 @@ jobs:
             type=sha,enable=${{ github.event_name == 'workflow_dispatch' }}
             type=raw,value=${{ inputs.extra_tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.extra_tag != '' }}
 
-      - name: Build and push
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          # Signed build provenance + a software bill of materials, attached to
-          # the image so a deployer can verify what they're running.
-          provenance: true
-          sbom: true
+      # metadata-action emits tags for every image in `images`; filter per
+      # registry so each manifest list only gets its own tags.
+      - name: Create manifest list and push (GHCR)
+        working-directory: ${{ runner.temp }}/digests/ghcr
+        env:
+          IMAGE: ${{ steps.reg.outputs.ghcr_image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          docker buildx imagetools create \
+            $(printf -- '-t %s ' $(grep '^ghcr\.io/' <<< "$TAGS")) \
+            $(printf "$IMAGE@sha256:%s " *)
+
+      - name: Create manifest list and push (Docker Hub)
+        if: steps.reg.outputs.dockerhub == 'true'
+        working-directory: ${{ runner.temp }}/digests/dockerhub
+        env:
+          IMAGE: ${{ steps.reg.outputs.dh_image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          docker buildx imagetools create \
+            $(printf -- '-t %s ' $(grep -v '^ghcr\.io/' <<< "$TAGS")) \
+            $(printf "$IMAGE@sha256:%s " *)
+
+      - name: Inspect image
+        env:
+          IMAGE: ${{ steps.reg.outputs.ghcr_image }}
+        run: docker buildx imagetools inspect "$IMAGE:${{ steps.meta.outputs.version }}"
