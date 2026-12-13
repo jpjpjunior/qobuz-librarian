@@ -228,11 +228,30 @@ def token_credential_generation(token) -> str:
     return credential_generation("", str(token or ""), source="token")
 
 
+_STREAMRIP_CRED_CACHE_LOCK = threading.Lock()
+_STREAMRIP_CRED_CACHE: tuple[str, tuple | None, dict] | None = None
+
+
 def _read_streamrip_qobuz(*, strict: bool = False) -> dict:
-    if not config.STREAMRIP_CONFIG.exists():
+    """The streamrip config's Qobuz credentials, stat-validated per call.
+
+    Every request passes through here (often several times, via several
+    helpers) while the file itself changes rarely, so the parse is cached
+    behind the file's identity: one stat decides a hit, and a rewrite raced
+    with the read is never cached."""
+    global _STREAMRIP_CRED_CACHE
+    path = config.STREAMRIP_CONFIG
+    path_str = os.fspath(path)
+    identity = state_file.file_identity(path)
+    if identity is None:
         return {}
+    with _STREAMRIP_CRED_CACHE_LOCK:
+        cached = _STREAMRIP_CRED_CACHE
+        if (cached is not None and cached[0] == path_str
+                and cached[1] == identity):
+            return dict(cached[2])
     try:
-        with open(config.STREAMRIP_CONFIG, "rb") as f:
+        with open(path, "rb") as f:
             cfg = tomllib.load(f)
     except Exception as exc:
         if strict:
@@ -241,12 +260,18 @@ def _read_streamrip_qobuz(*, strict: bool = False) -> dict:
             ) from exc
         return {}
     qobuz = cfg.get("qobuz") or {}
-    if not qobuz.get("use_auth_token"):
-        return {}
-    return {
-        "user_id": str(qobuz.get("email_or_userid", "") or "").strip(),
-        "token": str(qobuz.get("password_or_token", "") or "").strip(),
-    }
+    result = {}
+    if qobuz.get("use_auth_token"):
+        result = {
+            "user_id": str(qobuz.get("email_or_userid", "") or "").strip(),
+            "token": str(qobuz.get("password_or_token", "") or "").strip(),
+        }
+    # Only a stable read is worth caching: a config rewritten between the
+    # first stat and the parse would otherwise pin stale credentials.
+    if state_file.file_identity(path) == identity:
+        with _STREAMRIP_CRED_CACHE_LOCK:
+            _STREAMRIP_CRED_CACHE = (path_str, identity, dict(result))
+    return result
 
 
 def read_qobuz_credentials(*, strict: bool = False) -> QobuzCredentials:

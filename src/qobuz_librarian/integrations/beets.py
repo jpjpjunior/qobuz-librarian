@@ -65,6 +65,7 @@ from qobuz_librarian.safefile import (
     AT_FDCWD,
     delete_verified,
     fsync_dir,
+    fsync_directory_fd,
     named_entry_matches,
     named_entry_missing,
     rename_noreplace,
@@ -319,7 +320,7 @@ def _open_merge_chain(root_fd, parts, *, create=False, required_device=None):
                     raise
                 os.mkdir(part, 0o755, dir_fd=chain[-1])
                 child = _open_exact_merge_dir(chain[-1], part)
-                os.fsync(chain[-1])
+                fsync_directory_fd(chain[-1])
                 was_created = True
             if required_device is not None and int(os.fstat(child).st_dev) != int(required_device):
                 os.close(child)
@@ -2601,7 +2602,7 @@ def _remove_unwritten_managed_carrier(reservation, expected_owner):
         ):
             return False
         os.unlink(carrier_path.name, dir_fd=parent_chain[-1])
-        os.fsync(parent_chain[-1])
+        fsync_directory_fd(parent_chain[-1])
         return True
     except (OSError, TypeError, ValueError):
         return False
@@ -2686,7 +2687,7 @@ def _retire_managed_carrier(
             if legacy_fd is not None:
                 os.rmdir(quarantine_name, dir_fd=parent_fd)
                 try:
-                    os.fsync(parent_fd)
+                    fsync_directory_fd(parent_fd)
                 except OSError:
                     return ManagedCarrierRetirementResult(
                         ManagedCarrierRetirementOutcome.UNCERTAIN,
@@ -2715,7 +2716,7 @@ def _retire_managed_carrier(
         try:
             if legacy_fd is not None:
                 os.rmdir(quarantine_name, dir_fd=parent_fd)
-            os.fsync(parent_fd)
+            fsync_directory_fd(parent_fd)
         except OSError:
             return ManagedCarrierRetirementResult(
                 ManagedCarrierRetirementOutcome.UNCERTAIN,
@@ -3415,7 +3416,7 @@ def _remove_exact_ownership_marker(directory_fd, marker, expected_token):
         if _ownership_identity(named) != marker:
             return False
         os.unlink(_OWNERSHIP_MARKER, dir_fd=directory_fd)
-        os.fsync(directory_fd)
+        fsync_directory_fd(directory_fd)
         return True
     except (OSError, TypeError, ValueError):
         return False
@@ -3454,7 +3455,7 @@ def _remove_unpublished_marker(directory_fd, expected_token=None):
         ):
             return False
         os.unlink(_OWNERSHIP_MARKER, dir_fd=directory_fd)
-        os.fsync(directory_fd)
+        fsync_directory_fd(directory_fd)
         return True
     except OSError:
         return False
@@ -3489,7 +3490,7 @@ def remove_stale_ownership_folders():
                                 or not _remove_unpublished_marker(directory_fd)):
                     continue
                 if _remove_empty_dir(name, dir_fd=parent_fd):
-                    os.fsync(parent_fd)
+                    fsync_directory_fd(parent_fd)
                     removed += 1
             except OSError:
                 pass
@@ -3573,7 +3574,7 @@ def _reclaim_ownership_directories(root_fd, records, nonce):
             elif entries:
                 continue
             if _remove_empty_dir(original_name, dir_fd=parent_fd):
-                os.fsync(parent_fd)
+                fsync_directory_fd(parent_fd)
                 removed += 1
         except (OSError, TypeError, ValueError):
             pass
@@ -4693,7 +4694,7 @@ def _prepare_managed_beets_run(
             generation_zero["replaced_entries"] = capture["replaced_entries"]
         capture["last_hash"] = _write_managed_snapshot(carrier_file.fileno(), generation_zero)
 
-        os.fsync(parent_fd)
+        fsync_directory_fd(parent_fd)
         named = os.stat(
             carrier_path.name,
             dir_fd=parent_fd,
@@ -4738,7 +4739,7 @@ def _prepare_managed_beets_run(
                     and int(held.st_ino) == int(named.st_ino)
                 ):
                     os.unlink(carrier_path.name, dir_fd=parent_fd)
-                    os.fsync(parent_fd)
+                    fsync_directory_fd(parent_fd)
             except OSError:
                 pass
         if carrier_file is not None:

@@ -2571,9 +2571,13 @@ class _AlbumRun:
         if (result_status in ("downloaded", "partial") and self.token
                 and not getattr(self.args, "no_import", False)):
             if self.post_dir:
+                # Whole albums verify against the payload they were downloaded
+                # from (no per-track Qobuz lookups); gap fills keep their
+                # fetched-tracks scope.
                 warn_if_download_truncated(
                     self.post_dir, self.token, self.album.get("title"),
-                    self.missing if self.present else None)
+                    self.missing if self.present else self.qobuz_tracks,
+                    album=self.album)
 
         outcome = {
             "result": result_status,

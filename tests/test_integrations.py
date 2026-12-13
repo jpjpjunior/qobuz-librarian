@@ -90,7 +90,8 @@ def test_rip_reaps_a_timed_out_process_and_sorts_what_it_left(monkeypatch, tmp_p
     mp3 = tmp_path / "track.mp3"
     mp3.write_bytes(b"\x00" * 1000)
     # is_flac stubbed: only `good` verifies; the other FLAC is treated as broken.
-    with patch("qobuz_librarian.integrations.rip.is_flac", side_effect=lambda p: p == good):
+    with patch("qobuz_librarian.integrations.rip.is_flac",
+               side_effect=lambda p, quiet=False: p == good):
         kept, lossy, broken = cleanup_lossy([good, bad, mp3])
     assert kept == [good]
     assert lossy == [mp3] and broken == [bad]

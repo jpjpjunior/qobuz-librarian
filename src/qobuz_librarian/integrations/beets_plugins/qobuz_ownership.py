@@ -33,7 +33,7 @@ from qobuz_librarian.integrations.beets import (
     _write_managed_snapshot,
 )
 from qobuz_librarian.recovery import decode_recovery_json
-from qobuz_librarian.safefile import digest_fd, rename_noreplace
+from qobuz_librarian.safefile import digest_fd, fsync_directory_fd, rename_noreplace
 
 _MANIFEST_FD_ENV = "QOBUZ_LIBRARIAN_OWNERSHIP_FD"
 _NONCE_ENV = "QOBUZ_LIBRARIAN_OWNERSHIP_NONCE"
@@ -727,7 +727,7 @@ class QobuzOwnershipPlugin(BeetsPlugin):
             ):
                 return False
             os.rmdir(name, dir_fd=parent_fd)
-            os.fsync(parent_fd)
+            fsync_directory_fd(parent_fd)
         except (OSError, TypeError, ValueError):
             return False
         key = os.fsencode(record["relative"])
@@ -808,7 +808,7 @@ class QobuzOwnershipPlugin(BeetsPlugin):
                 raise
             finally:
                 os.close(marker_fd)
-            os.fsync(child)
+            fsync_directory_fd(child)
             record["directory"] = _ownership_identity(os.fstat(child))
             self._write_locked(sealed=False, items=[])
 
@@ -850,7 +850,7 @@ class QobuzOwnershipPlugin(BeetsPlugin):
             record["published"] = True
             record["directory"] = _ownership_identity(current)
             self._write_locked(sealed=False, items=[])
-            os.fsync(parent_fd)
+            fsync_directory_fd(parent_fd)
             if not self._parent_chain_is_named_locked(
                 parent_chain, parent_names
             ):

@@ -5,6 +5,8 @@ import threading
 
 from fastapi.responses import RedirectResponse
 
+from qobuz_librarian import config as cfg
+from qobuz_librarian import state_file
 from qobuz_librarian.integrations import downsample_engine
 from qobuz_librarian.library import candidate_premise, downsample_state, generation_state
 from qobuz_librarian.quality import upgrade_state
@@ -28,7 +30,48 @@ def _upgrade_unavailable_response():
     return RedirectResponse(url="/", status_code=303)
 
 
+_SUMMARY_MEMO_LOCK = threading.Lock()
+_UPGRADE_SUMMARY_MEMO: tuple | None = None
+_DOWNSAMPLE_SUMMARY_MEMO: tuple | None = None
+
+
+def _summary_stamp(state_path, extra=()):
+    """Every file a saved-review summary reads, identified. The pages re-run
+    these summaries on every request and the cost is the JSON re-parsing, so
+    the store identities alone decide a recompute; a hit only refreshes the
+    relative-age label, which drifts with the clock, not the files."""
+    return (
+        str(state_path),
+        state_file.file_identity(state_path),
+        state_file.file_identity(cfg.LIBRARY_GENERATION_STATE_FILE),
+        state_file.file_identity(cfg.REVIEW_BADGE_STATE_FILE),
+        state_file.file_identity(cfg.HIDDEN_FILE),
+        *extra,
+    )
+
+
 def _upgrade_state_summary():
+    global _UPGRADE_SUMMARY_MEMO
+    stamp = _summary_stamp(
+        cfg.UPGRADE_STATE_FILE,
+        (state_file.file_identity(settings_store.SETTINGS_FILE),))
+    with _SUMMARY_MEMO_LOCK:
+        cached = _UPGRADE_SUMMARY_MEMO
+    if cached is not None and cached[0] == stamp:
+        summary = {**cached[1]}
+        scanned_at = cached[2]
+        summary["updated"] = (job_labels._format_age(scanned_at)
+                              if summary.get("complete") and scanned_at
+                              else None)
+        summary["candidates"] = list(summary["candidates"])
+        return summary
+    summary, scanned_at = _compute_upgrade_state_summary()
+    with _SUMMARY_MEMO_LOCK:
+        _UPGRADE_SUMMARY_MEMO = (stamp, summary, scanned_at)
+    return summary
+
+
+def _compute_upgrade_state_summary():
     state = upgrade_state.load()
     authority = generation_state.load()
     generation = int(authority.get("generation") or 0)
@@ -83,7 +126,7 @@ def _upgrade_state_summary():
         "updated": (job_labels._format_age(scanned_at)
                     if complete and scanned_at else None),
         "updated_at": state.get("updated_at"),
-    }
+    }, scanned_at
 
 
 def _effective_upgrade_quality_signature():
@@ -96,6 +139,24 @@ def _effective_upgrade_quality_signature():
 
 
 def _downsample_state_summary():
+    global _DOWNSAMPLE_SUMMARY_MEMO
+    stamp = _summary_stamp(cfg.DOWNSAMPLE_STATE_FILE)
+    with _SUMMARY_MEMO_LOCK:
+        cached = _DOWNSAMPLE_SUMMARY_MEMO
+    if cached is not None and cached[0] == stamp:
+        summary = {**cached[1]}
+        scanned_at = cached[2]
+        summary["updated"] = (job_labels._format_age(scanned_at)
+                              if scanned_at else None)
+        summary["candidates"] = list(summary["candidates"])
+        return summary
+    summary, scanned_at = _compute_downsample_state_summary()
+    with _SUMMARY_MEMO_LOCK:
+        _DOWNSAMPLE_SUMMARY_MEMO = (stamp, summary, scanned_at)
+    return summary
+
+
+def _compute_downsample_state_summary():
     state = downsample_state.load()
     authority = generation_state.load()
     generation = int(authority.get("generation") or 0)
@@ -133,7 +194,7 @@ def _downsample_state_summary():
         "updated": job_labels._format_age(scanned_at) if scanned_at else None,
         "scanned_at": scanned_at,
         "updated_at": state.get("updated_at"),
-    }
+    }, scanned_at
 
 
 def _visible_saved_review_candidates(surface, candidates):
@@ -314,9 +375,17 @@ _SAVED_REVIEW_TITLES_PRIOR = {
 _SAVED_REVIEW_LOCK = threading.RLock()
 
 
-def _saved_state_summary(surface):
+def _saved_state_summary(surface, *, fresh=False):
+    """The surface's saved summary. ``fresh`` skips the render cache for
+    callers that must compare against current data - such as the approval
+    sync, which gates file changes on it - and for tests driving in-memory
+    state no file identity would reflect."""
     if surface == "upgrade":
+        if fresh:
+            return _compute_upgrade_state_summary()[0]
         return _upgrade_state_summary()
+    if fresh:
+        return _compute_downsample_state_summary()[0]
     return _downsample_state_summary()
 
 
@@ -459,7 +528,7 @@ def _sync_saved_review_before_approve(job):
     if not _is_saved_review(job):
         return job
     with _SAVED_REVIEW_LOCK:
-        state = _saved_state_summary(surface)
+        state = _saved_state_summary(surface, fresh=True)
         current = {
             "candidates": state["candidates"] if state.get("complete") else [],
         }
@@ -483,7 +552,7 @@ def open_saved_review(job):
             or not _is_saved_review(job)):
         return job
     with _SAVED_REVIEW_LOCK:
-        state = _saved_state_summary(surface)
+        state = _saved_state_summary(surface, fresh=True)
         if (not state["complete"]
                 or state.get("stale") and surface == "upgrade"
                 or _active_saved_review_claim(surface, state) is not None):
@@ -541,7 +610,7 @@ def _review_job_from_current_saved_state(surface, *, create=True):
     with _SAVED_REVIEW_LOCK:
         if surface not in _SAVED_REVIEW_TITLES:
             raise ValueError("unsupported saved review surface")
-        state = _saved_state_summary(surface)
+        state = _saved_state_summary(surface, fresh=True)
         if not state["complete"] or not state["candidates"]:
             return None
         if surface == "upgrade" and state.get("stale"):

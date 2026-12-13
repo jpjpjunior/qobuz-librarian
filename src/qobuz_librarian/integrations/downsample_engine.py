@@ -296,31 +296,40 @@ def scan_dir_for_hires(directory):
     don't shrink), so a saving estimate scaled off it isn't inflated by a big
     embedded cover. The downsample scan uses this to build review candidates;
     downsample_dir runs the same probe before it resamples.
+
+    The walk is os.walk, never descending into symlinked dirs, and only
+    entries whose name suggests FLAC are stat'd: rglob built a Path and
+    stat'd every entry of the tree (is_file), which on a large library cost
+    more than the tag-cache reads it fed.
     """
     directory = Path(directory)
     hires = []
     n_flac = 0
     if not directory.is_dir():
         return {"hires": hires, "n_flac": 0}
-    for p in directory.rglob("*"):
-        # Case-insensitive: the rest of the app indexes *.FLAC too (suffix.lower),
-        # so a case-sensitive glob would hide uppercase-extension files here.
-        if (scanner.is_library_system_folder(p.name) or not p.is_file()
-                or p.suffix.lower() != ".flac"):
-            continue
-        n_flac += 1
-        sr = _scan_sample_rate(p)
-        rate = target_rate(sr)
-        if not rate:
-            continue
-        try:
-            size = p.stat().st_size
-        except OSError:
-            continue
-        offset = flac_audio_offset(p)
-        audio_size = max(0, size - offset) if offset else size
-        hires.append({"path": str(p), "sr": sr, "target": rate,
-                      "size": size, "audio_size": audio_size})
+    for dirpath, _dirnames, filenames in os.walk(directory, followlinks=False):
+        for name in filenames:
+            # Case-insensitive: the rest of the app indexes *.FLAC too (suffix.lower),
+            # so a case-sensitive glob would hide uppercase-extension files here.
+            i = name.rfind(".")
+            if i <= 0 or name[i:].lower() != ".flac":
+                continue
+            if scanner.is_library_system_folder(name):
+                continue
+            p = Path(dirpath, name)
+            n_flac += 1
+            sr = _scan_sample_rate(p)
+            rate = target_rate(sr)
+            if not rate:
+                continue
+            try:
+                size = p.stat().st_size
+            except OSError:
+                continue
+            offset = flac_audio_offset(p)
+            audio_size = max(0, size - offset) if offset else size
+            hires.append({"path": str(p), "sr": sr, "target": rate,
+                          "size": size, "audio_size": audio_size})
     return {"hires": hires, "n_flac": n_flac}
 
 

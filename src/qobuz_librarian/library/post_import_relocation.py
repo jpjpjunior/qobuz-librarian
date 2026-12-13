@@ -43,7 +43,7 @@ from qobuz_librarian.library.post_import_relocation_db import (
 from qobuz_librarian.recovery import decode_recovery_json
 from qobuz_librarian.run_lock import RunLockLease
 from qobuz_librarian.safefile import digest_fd as _digest_fd
-from qobuz_librarian.safefile import exclusive_lock, write_new_at
+from qobuz_librarian.safefile import exclusive_lock, fsync_directory_fd, write_new_at
 from qobuz_librarian.safefile import named_entry_matches as _named_entry_matches
 from qobuz_librarian.safefile import named_entry_missing as _name_missing
 from qobuz_librarian.safefile import rename_noreplace as _rename_noreplace
@@ -269,7 +269,7 @@ def _open_relative_directories(root_fd, parts, *, create=False) -> _DescriptorOw
                 if not create:
                     raise
                 os.mkdir(part, 0o700, dir_fd=parent_fd)
-                os.fsync(parent_fd)
+                fsync_directory_fd(parent_fd)
                 child = descriptors.open(
                     lambda: _open_directory(part, dir_fd=parent_fd),
                     visible=True,
@@ -721,7 +721,7 @@ def _locked_namespace(*, create):
                 yield None
                 return
             os.mkdir(_NAMESPACE_NAME, 0o700, dir_fd=data_fd)
-            os.fsync(data_fd)
+            fsync_directory_fd(data_fd)
             namespace_fd = _open_directory(_NAMESPACE_NAME, dir_fd=data_fd)
         if not _named_matches(data_fd, _NAMESPACE_NAME, namespace_fd, directory=True):
             raise OSError("relocation journal directory changed while it was opened")
@@ -794,7 +794,7 @@ def _write_journal(namespace_fd, payload, *, initial=False) -> None:
             if current.get("operation_id") != operation_id:
                 raise OSError("relocation journal changed before update")
             os.replace(temporary, name, src_dir_fd=namespace_fd, dst_dir_fd=namespace_fd)
-        os.fsync(namespace_fd)
+        fsync_directory_fd(namespace_fd)
     finally:
         try:
             os.unlink(temporary, dir_fd=namespace_fd)
@@ -809,7 +809,7 @@ def _unlink_journal(namespace_fd, operation_id) -> None:
         if not _named_matches(namespace_fd, name, descriptor):
             raise OSError("relocation journal changed before cleanup")
         os.unlink(name, dir_fd=namespace_fd)
-        os.fsync(namespace_fd)
+        fsync_directory_fd(namespace_fd)
     finally:
         os.close(descriptor)
 
@@ -1066,7 +1066,7 @@ def _copy_tree_contents(source_fd, destination_fd, snapshot, relative="") -> Non
                 source_child, destination_child, snapshot, child_relative
             )
             os.fchmod(destination_child, expected["mode"])
-            os.fsync(destination_child)
+            fsync_directory_fd(destination_child)
             os.utime(
                 name,
                 ns=(expected["modified_ns"], expected["modified_ns"]),
@@ -1074,12 +1074,12 @@ def _copy_tree_contents(source_fd, destination_fd, snapshot, relative="") -> Non
                 follow_symlinks=False,
             )
             # The timestamp update follows the earlier directory fsync.
-            os.fsync(destination_child)
+            fsync_directory_fd(destination_child)
         finally:
             if destination_child is not None:
                 os.close(destination_child)
             os.close(source_child)
-    os.fsync(destination_fd)
+    fsync_directory_fd(destination_fd)
 
 
 def _workspace_name(operation_id) -> str:
@@ -1095,8 +1095,8 @@ def _create_workspace(root_fd, operation_id) -> tuple[str, int, dict]:
     try:
         if not _named_matches(root_fd, name, descriptor, directory=True):
             raise OSError("relocation workspace changed during creation")
-        os.fsync(descriptor)
-        os.fsync(root_fd)
+        fsync_directory_fd(descriptor)
+        fsync_directory_fd(root_fd)
         record = _stat_record(os.fstat(descriptor))
         return name, descriptor, record
     except BaseException:
@@ -1156,7 +1156,7 @@ def _prepare_units(source_fd, workspace_fd, payload, namespace_fd) -> None:
                         raise OSError("relocation source tree changed before copy")
                     _copy_tree_contents(source, destination, expected)
                     os.fchmod(destination, expected["root"]["mode"])
-                    os.fsync(destination)
+                    fsync_directory_fd(destination)
                     if not _snapshot_matches(source, expected):
                         raise OSError("relocation source tree changed during copy")
                 finally:
@@ -1180,7 +1180,7 @@ def _prepare_units(source_fd, workspace_fd, payload, namespace_fd) -> None:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
-            os.fsync(workspace_fd)
+            fsync_directory_fd(workspace_fd)
             _write_journal(namespace_fd, payload)
             _checkpoint("after-copy-container")
             source, chain = _open_relative_file(source_fd, source_relative)
@@ -1197,7 +1197,7 @@ def _prepare_units(source_fd, workspace_fd, payload, namespace_fd) -> None:
         else:
             raise ValueError("relocation unit type is invalid")
         _checkpoint("after-copy-data")
-        os.fsync(workspace_fd)
+        fsync_directory_fd(workspace_fd)
         unit["prepared_record"] = prepared
         payload["copying_index"] = None
         _write_journal(namespace_fd, payload)
@@ -1319,7 +1319,7 @@ def _ensure_destination_artist(root_fd, payload, namespace_fd) -> None:
         if expected is not None:
             raise OSError("relocation destination artist disappeared") from None
         os.mkdir(artist, 0o755, dir_fd=root_fd)
-        os.fsync(root_fd)
+        fsync_directory_fd(root_fd)
         descriptor = _open_directory(artist, dir_fd=root_fd)
         if not _named_matches(root_fd, artist, descriptor, directory=True):
             os.close(descriptor)
@@ -1386,8 +1386,8 @@ def _publish_units(root_fd, workspace_fd, payload) -> None:
                 _close_all(nested_chain)
                 if state_after != "public":
                     raise
-            os.fsync(workspace_fd)
-            os.fsync(destination_parent)
+            fsync_directory_fd(workspace_fd)
+            fsync_directory_fd(destination_parent)
             state_after, _, _, nested_chain = _unit_layout(
                 root_fd, workspace_fd, payload, unit
             )
@@ -1441,8 +1441,8 @@ def _rollback_units(root_fd, workspace_fd, payload) -> None:
                 _close_all(nested_chain)
                 if state_after != "private":
                     raise
-            os.fsync(destination_parent)
-            os.fsync(workspace_fd)
+            fsync_directory_fd(destination_parent)
+            fsync_directory_fd(workspace_fd)
         finally:
             _close_all(chain)
 
@@ -1463,7 +1463,7 @@ def _delete_tree_contents(directory_fd, snapshot) -> None:
             ):
                 raise OSError("private relocation file changed before cleanup")
             os.unlink(name, dir_fd=parent_fd)
-            os.fsync(parent_fd)
+            fsync_directory_fd(parent_fd)
         finally:
             if descriptor is not None:
                 os.close(descriptor)
@@ -1485,7 +1485,7 @@ def _delete_tree_contents(directory_fd, snapshot) -> None:
             ):
                 raise OSError("private relocation directory changed before cleanup")
             os.rmdir(name, dir_fd=parent_fd)
-            os.fsync(parent_fd)
+            fsync_directory_fd(parent_fd)
         finally:
             if child is not None:
                 os.close(child)
@@ -1505,7 +1505,7 @@ def _remove_unit(workspace_fd, unit) -> None:
             ):
                 raise OSError("private relocation file changed before cleanup")
             os.unlink(name, dir_fd=workspace_fd)
-            os.fsync(workspace_fd)
+            fsync_directory_fd(workspace_fd)
         finally:
             os.close(descriptor)
         return
@@ -1517,7 +1517,7 @@ def _remove_unit(workspace_fd, unit) -> None:
         if os.listdir(descriptor):
             raise OSError("private relocation tree is not empty after cleanup")
         os.rmdir(name, dir_fd=workspace_fd)
-        os.fsync(workspace_fd)
+        fsync_directory_fd(workspace_fd)
     finally:
         os.close(descriptor)
 
@@ -1553,7 +1553,7 @@ def _remove_workspace(root_fd, workspace_fd, payload) -> None:
                 os.unlink(name, dir_fd=workspace_fd)
             else:
                 raise OSError("unfinished relocation copy cannot be reclaimed")
-            os.fsync(workspace_fd)
+            fsync_directory_fd(workspace_fd)
             continue
         _remove_unit(workspace_fd, unit)
     if os.listdir(workspace_fd):
@@ -1562,7 +1562,7 @@ def _remove_workspace(root_fd, workspace_fd, payload) -> None:
     if not _named_matches(root_fd, name, workspace_fd, directory=True):
         raise OSError("relocation workspace changed before removal")
     os.rmdir(name, dir_fd=root_fd)
-    os.fsync(root_fd)
+    fsync_directory_fd(root_fd)
 
 
 def _remove_incomplete_tree(directory_fd, *, depth=0) -> None:
@@ -1577,7 +1577,7 @@ def _remove_incomplete_tree(directory_fd, *, depth=0) -> None:
                 if not _named_matches(directory_fd, name, descriptor):
                     raise OSError("unfinished relocation file changed")
                 os.unlink(name, dir_fd=directory_fd)
-                os.fsync(directory_fd)
+                fsync_directory_fd(directory_fd)
             finally:
                 os.close(descriptor)
         elif stat.S_ISDIR(value.st_mode):
@@ -1589,7 +1589,7 @@ def _remove_incomplete_tree(directory_fd, *, depth=0) -> None:
                 if os.listdir(descriptor):
                     raise OSError("unfinished relocation directory is not empty")
                 os.rmdir(name, dir_fd=directory_fd)
-                os.fsync(directory_fd)
+                fsync_directory_fd(directory_fd)
             finally:
                 os.close(descriptor)
         else:
@@ -1612,7 +1612,7 @@ def _remove_created_artist_if_empty(root_fd, payload) -> None:
             and not os.listdir(descriptor)
         ):
             os.rmdir(artist, dir_fd=root_fd)
-            os.fsync(root_fd)
+            fsync_directory_fd(root_fd)
     finally:
         os.close(descriptor)
 
@@ -1926,7 +1926,7 @@ def _unlink_exact_source_file(
             ):
                 return False
             os.unlink(retired_name, dir_fd=workspace_fd)
-            os.fsync(workspace_fd)
+            fsync_directory_fd(workspace_fd)
             return True
         except (OSError, TypeError, ValueError):
             return False
@@ -1969,7 +1969,7 @@ def _unlink_exact_source_file(
         ):
             return False
         os.unlink(source_name, dir_fd=source_parent)
-        os.fsync(source_parent)
+        fsync_directory_fd(source_parent)
         return True
     except (OSError, TypeError, ValueError):
         return False
@@ -2471,7 +2471,7 @@ class _PayloadRecovery:
                         "an unfinished relocation workspace is not empty"
                     )
                 os.rmdir(workspace_name, dir_fd=self.root_fd)
-                os.fsync(self.root_fd)
+                fsync_directory_fd(self.root_fd)
             finally:
                 os.close(descriptor)
         _remove_created_artist_if_empty(self.root_fd, self.payload)
@@ -2732,7 +2732,7 @@ def _clean_journal_temps(namespace_fd, root_fd) -> None:
                     "a relocation has a workspace but no canonical journal"
                 )
             os.unlink(name, dir_fd=namespace_fd)
-            os.fsync(namespace_fd)
+            fsync_directory_fd(namespace_fd)
         finally:
             os.close(descriptor)
 

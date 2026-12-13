@@ -177,16 +177,39 @@ def fsync_dir(path, *, strict=False) -> bool:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
-            os.fsync(descriptor)
+            fsync_directory_fd(descriptor, strict=strict)
         finally:
             os.close(descriptor)
-    except OSError as exc:
-        if exc.errno in (errno.EINVAL, errno.ENOTSUP):
-            return True
+    except OSError:
         if strict:
             raise
         return False
     return True
+
+
+def fsync_directory_fd(descriptor, *, strict=True) -> bool:
+    """Fsync one open folder descriptor; make its entries durable.
+
+    Like fsync_dir's stance: a filesystem that cannot sync folders at all -
+    CIFS/SMB fails fsync on a directory fd with EINVAL, and some FUSE
+    mounts do the same - counts as done, because the entries are as
+    durable as that filesystem keeps them anyway. The check is anchored to
+    the descriptor being a directory, so a real EINVAL on a file stays an
+    error. Any other failure raises when strict, and otherwise returns
+    False."""
+    try:
+        os.fsync(descriptor)
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.ENOTSUP):
+            try:
+                if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                    return True
+            except OSError:
+                pass
+        if strict:
+            raise
+        return False
 
 
 def fsync_dirs(*descriptors) -> None:
@@ -201,7 +224,7 @@ def fsync_dirs(*descriptors) -> None:
         identity = (int(current.st_dev), int(current.st_ino))
         if identity in synced:
             continue
-        os.fsync(descriptor)
+        fsync_directory_fd(descriptor)
         synced.add(identity)
 
 

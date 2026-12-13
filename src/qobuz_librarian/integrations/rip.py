@@ -1,4 +1,5 @@
 """Streamrip download wrapper and staging utilities."""
+import functools
 import importlib.util
 import os
 import re
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from qobuz_librarian import config as cfg
@@ -237,6 +239,36 @@ def is_flac(path: Path, *, quiet=False) -> bool:
     return True
 
 
+def _flac_verify_workers():
+    """The RESAMPLE_WORKERS override (an env var, like the ffmpeg pool uses),
+    or 4; a bad value must not poison import or crash the pool."""
+    try:
+        return int(os.environ.get("RESAMPLE_WORKERS", "4"))
+    except (TypeError, ValueError):
+        return 4
+
+
+def verify_flacs_parallel(paths, *, quiet=False, max_workers=None):
+    """Verify multiple FLAC files concurrently via ``is_flac``.
+
+    ``flac -t`` runs in its own process per file, so the checks overlap in a
+    thread pool instead of leaving the other cores idle one file at a time -
+    the difference is minutes on a multi-track album from a network mount -
+    while keeping per-file verdicts and fallback behavior identical to
+    ``is_flac``. Per-file warnings may interleave, nothing else changes."""
+    path_list = [Path(p) for p in paths]
+    if not path_list:
+        return {}
+    if len(path_list) == 1:
+        return {path_list[0]: is_flac(path_list[0], quiet=quiet)}
+    workers = max_workers or min(
+        len(path_list), max(2, _flac_verify_workers()))
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="flac-verify") as ex:
+        results = list(ex.map(lambda p: is_flac(p, quiet=quiet), path_list))
+    return dict(zip(path_list, results))
+
+
 def _kill_process_group(proc):
     """Best-effort: kill rip's whole process group, fall back to .kill().
 
@@ -269,12 +301,19 @@ def _terminate(proc, reader):
     reader.join(timeout=5)
 
 
+@functools.lru_cache(maxsize=1)
+def _cached_rip_command() -> tuple[str, ...]:
+    if importlib.util.find_spec("streamrip") is not None:
+        return (sys.executable, "-m", "qobuz_librarian.integrations.rip_launch")
+    return ("rip",)
+
+
 def rip_command():
     """streamrip through the launcher when it shares this interpreter (the
-    image), else whatever `rip` is on PATH."""
-    if importlib.util.find_spec("streamrip") is not None:
-        return [sys.executable, "-m", "qobuz_librarian.integrations.rip_launch"]
-    return ["rip"]
+    image), else whatever `rip` is on PATH. The lookup is cached: find_spec
+    walks sys.path on every call, and whether streamrip shares this
+    interpreter cannot change while the process runs."""
+    return list(_cached_rip_command())
 
 
 def rip_url(url, timeout=None, live_output=False, quality=None,
@@ -554,12 +593,19 @@ def cleanup_lossy(new_files, *, owner=None, on_intent=None, keep_broken=False):
         raise ValueError("reject cleanup checkpoint must be callable")
 
     kept, lossy, broken = [], [], []
+    # Verify every .flac candidate before the sort loop: the checks run as
+    # their own processes and overlap in a small pool, where the loop below
+    # would run them one at a time. The receipt check inside the loop is what
+    # guards against a file replaced mid-verify, so front-loading the verdicts
+    # costs nothing in safety.
+    flac_paths = [f for f in new_files if Path(f).suffix.lower() == ".flac"]
+    verdicts = verify_flacs_parallel(flac_paths, quiet=keep_broken) if flac_paths else {}
     for f in new_files:
         receipt = f if isinstance(f, StagedFile) else capture_file(f)
         path = Path(f)
         ext = f.suffix.lower()
         if ext == ".flac":
-            if is_flac(path, quiet=True) if keep_broken else is_flac(path):
+            if verdicts[path]:
                 # Validation belongs to the exact receipt, not the public
                 # filename. A replacement that arrived while flac(1) ran is
                 # neither credited nor moved by this run.

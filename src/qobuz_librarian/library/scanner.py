@@ -43,21 +43,58 @@ def iter_tree_no_symlinks(root: Path, errors=None):
     the walk continues past it, so the listing is incomplete and conclusions
     like "contains no audio" must not be drawn (or cached) from it.
     """
-    def _onerror(err):
-        # os.walk swallows scandir failures by default - a permission-denied
-        # or I/O-failed subdir would then silently drop its tracks from the
-        # scan with no signal at all.
-        vlog(f"scan: couldn't read {getattr(err, 'filename', root)}: {err}")
-        if errors is None:
-            raise err
-        errors.append(err)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False,
-                                                onerror=_onerror):
+                                                onerror=_walk_error(root, errors)):
         dp = Path(dirpath)
         for name in dirnames:
             yield dp / name
         for name in filenames:
             yield dp / name
+
+
+def _walk_error(root, errors):
+    """The onerror handler for os.walk: never swallow a failed scandir.
+
+    os.walk swallows scandir failures by default - a permission-denied or
+    I/O-failed subdir would then silently drop its tracks from the scan with
+    no signal at all. Pass ``errors`` (a list) to record the failure and keep
+    walking; with None the error propagates to the caller.
+    """
+    def _onerror(err):
+        vlog(f"scan: couldn't read {getattr(err, 'filename', root)}: {err}")
+        if errors is None:
+            raise err
+        errors.append(err)
+    return _onerror
+
+
+def _dir_parts_ok(dirpath: str, root: str) -> bool:
+    """Whether every folder between ``root`` and ``dirpath`` (both inclusive)
+    passes is_library_system_folder - the directory-chain half of
+    in_system_folder, with the entry's own name left to the caller.
+
+    String-based and hoisted per directory: the pathlib ``relative_to`` +
+    ``parts`` walk this replaces ran once per FILE, re-parsing the whole path
+    every time, and at ~60% of a warm scan's wall time it cost more than the
+    tag cache lookups it accompanied."""
+    try:
+        rel = os.path.relpath(dirpath, root)
+    except ValueError:  # e.g. Windows, root and dirpath on different drives
+        return False
+    if rel == os.curdir:
+        return True
+    return not any(is_library_system_folder(part) for part in rel.split(os.sep))
+
+
+def _is_audio_name(name: str, exts) -> bool:
+    """Whether ``name``'s suffix is an audio extension in ``exts``.
+
+    Mirrors pathlib's Path.suffix on the final component: a leading dot is
+    not a suffix (".flac" and "x." have none), so macOS junk such as
+    "._01 Song.flac" keeps its real suffix while a bare ".flac" never
+    matches."""
+    i = name.rfind(".")
+    return i > 0 and name[i:].lower() in exts
 
 log = logging.getLogger("qobuz_librarian")
 
@@ -284,23 +321,44 @@ def read_album_dir(album_dir: Path, walk_errors=None):
     # The tag cache checks each file against the stat taken here.
     read_generation = flac_cache.removal_generation
     signatures = {}
-    _exts = set(config.AUDIO_EXTS)
+    _exts = frozenset(config.AUDIO_EXTS)
+    root_str = os.fspath(album_dir)
     try:
-        for f in iter_tree_no_symlinks(album_dir, errors=walk_errors):
+        for dirpath, dirnames, filenames in os.walk(
+                album_dir, followlinks=False, onerror=_walk_error(album_dir, walk_errors)):
             try:
+                # The folder chain above this directory is the same for every
+                # entry in it, so it is checked once here rather than per
+                # file; the entry's own name is checked in the loop below.
+                dir_ok = _dir_parts_ok(dirpath, root_str)
                 # A hidden name is a Downsample temp or a macOS "._"
                 # resource file, and a hidden or system folder holds a
                 # share's own copies (.AppleDouble, #recycle), never tracks.
-                if (f.suffix.lower() in _exts
-                        and not in_system_folder(f, album_dir)
-                        and not _undecodable(f.parent) and not _undecodable(f)
-                        and _is_type(f, stat.S_ISREG, signatures)):
+                # Directories are checked like files: a folder named like an
+                # audio file still fails the regular-file test, as before.
+                for name in dirnames + filenames:
+                    if (not _is_audio_name(name, _exts)
+                            or not dir_ok
+                            or is_library_system_folder(name)
+                            or _undecodable(dirpath)
+                            or _undecodable(os.path.join(dirpath, name))):
+                        continue
+                    f = Path(dirpath, name)
+                    try:
+                        if not _is_type(f, stat.S_ISREG, signatures):
+                            continue
+                    except OSError as e:
+                        if walk_errors is None:
+                            raise
+                        walk_errors.append(f"{f}: {e}")
+                        vlog(f"skipping unreadable entry {f} in {album_dir}: {e}")
+                        continue
                     audio_files.append(f)
             except OSError as e:
                 if walk_errors is None:
                     raise
-                walk_errors.append(f"{f}: {e}")
-                vlog(f"skipping unreadable entry {f} in {album_dir}: {e}")
+                walk_errors.append(f"{dirpath}: {e}")
+                vlog(f"skipping unreadable entry in {dirpath}: {e}")
     except OSError as e:
         if walk_errors is None:
             raise
@@ -390,26 +448,37 @@ def _has_audio_anywhere(d: Path, walk_errors=None):
             return True
     elif cached is not None:
         return cached
-    exts = set(config.AUDIO_EXTS)
+    exts = frozenset(config.AUDIO_EXTS)
     error_count = len(walk_errors) if walk_errors is not None else 0
     found = False
+    root_str = os.fspath(d)
     try:
-        for f in iter_tree_no_symlinks(d, errors=walk_errors):
+        for dirpath, dirnames, filenames in os.walk(d, followlinks=False,
+                                                    onerror=_walk_error(d, walk_errors)):
             if found:
                 continue
-            try:
-                # Suffix first: an errors caller walks to the end, and
-                # stat'ing every entry would cost a syscall per file.
-                if (f.suffix.lower() in exts and not in_system_folder(f, d)
-                        and _is_type(f, stat.S_ISREG)):
+            # The folder chain above this directory is the same for every
+            # entry in it: checked once per directory rather than per entry.
+            dir_ok = _dir_parts_ok(dirpath, root_str)
+            for name in dirnames + filenames:
+                if found:
+                    break
+                try:
+                    # Suffix first: an errors caller walks to the end, and
+                    # stat'ing every entry would cost a syscall per file.
+                    if (not _is_audio_name(name, exts)
+                            or not dir_ok
+                            or is_library_system_folder(name)
+                            or not _is_type(Path(dirpath, name), stat.S_ISREG)):
+                        continue
                     found = True
                     if walk_errors is None:
                         _HAS_AUDIO_CACHE[key] = _AUDIO_FOUND_EARLY
                         return True
-            except OSError as e:
-                if walk_errors is None:
-                    raise
-                walk_errors.append(f"{f}: {e}")
+                except OSError as e:
+                    if walk_errors is None:
+                        raise
+                    walk_errors.append(f"{Path(dirpath, name)}: {e}")
     except OSError as e:
         if walk_errors is None:
             raise

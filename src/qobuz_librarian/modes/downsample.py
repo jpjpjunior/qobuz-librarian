@@ -189,6 +189,7 @@ class _DownsampleWalk:
             hidden=hidden,
             on_artist=_on_artist,
             discovery_errors=self.discovery_errors,
+            workers=max(1, int(cfg.ARTIST_SCAN_WORKERS)),
             persist=not self.args.dry_run,
         )
         if sys.stdout.isatty():

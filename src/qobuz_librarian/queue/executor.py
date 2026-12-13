@@ -2542,9 +2542,14 @@ class _QueueFlush:
             # the real Qobuz length. Advisory: it never alters the album.
             if post_dir is not None and self.token and item.get("n_ok", 0) > 0:
                 try:
+                    # A gap fill re-verifies just the fetched tracks; a whole
+                    # album verifies against the payload it was downloaded
+                    # from, so no per-track Qobuz lookup is spent here.
                     warn_if_download_truncated(
                         post_dir, self.token, item["album"].get("title"),
-                        item["missing"] if item.get("present") else None)
+                        item["missing"] if item.get("present")
+                        else (item["album"].get("tracks") or {}).get("items"),
+                        album=item["album"])
                 except Exception as _e_rc:
                     vlog(f"post-download recheck raised: {_e_rc}")
             # Qobuz throttles sustained bulk queues. When the last rip showed

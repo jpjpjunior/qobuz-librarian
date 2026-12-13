@@ -2364,6 +2364,8 @@ class _LibraryScan:
             hidden=self.hidden,
             discovery_errors=self.local_discovery_errors,
             cancel_check=lambda: bool(self.job.cancel_requested),
+            workers=max(1, int(cfg.ARTIST_SCAN_WORKERS)),
+            pool_kwargs=job_mgr.pool_initializer_kwargs(),
             persist=False,
             skip_unchanged=self.cheap_refresh,
             on_artist=lambda ad, _specs, _err, done_i, total_i: self._push_step(
@@ -4557,6 +4559,8 @@ def scan_downsamples(job):
         cancel_check=lambda: bool(job.cancel_requested),
         on_artist=_on_artist,
         discovery_errors=unreadable_artists,
+        workers=max(1, int(cfg.ARTIST_SCAN_WORKERS)),
+        pool_kwargs=job_mgr.pool_initializer_kwargs(),
     )
     unchecked = len(refresh.errors)
     if not job.cancel_requested and unchecked:

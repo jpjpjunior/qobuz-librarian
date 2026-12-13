@@ -25,6 +25,7 @@ from qobuz_librarian.safefile import (
     delete_verified,
     fsync_dir,
     fsync_dirs,
+    fsync_directory_fd,
     snapshot_tree,
     write_new_at,
 )
@@ -522,7 +523,7 @@ def _open_retry_root():
     try:
         try:
             os.mkdir(retry_name, mode=0o700, dir_fd=staging_fd)
-            os.fsync(staging_fd)
+            fsync_directory_fd(staging_fd)
         except FileExistsError:
             pass
         retry_fd = os.open(retry_name, _directory_flags(), dir_fd=staging_fd)
@@ -548,7 +549,7 @@ def create_staging_run(*, owner=None, on_created=None):
             name = f".qobuz-run-{secrets.token_hex(12)}"
             try:
                 os.mkdir(name, mode=0o700, dir_fd=staging_fd)
-                os.fsync(staging_fd)
+                fsync_directory_fd(staging_fd)
                 receipt = capture_tree(staging / name)
                 if receipt is None:
                     raise OSError("couldn't seal the staging run directory")
@@ -566,7 +567,7 @@ def create_staging_run(*, owner=None, on_created=None):
                             )
                             if _identity(named) == receipt.root_identity:
                                 os.rmdir(name, dir_fd=staging_fd)
-                                os.fsync(staging_fd)
+                                fsync_directory_fd(staging_fd)
                                 removed = True
                         except OSError:
                             pass
@@ -647,7 +648,7 @@ def keep_staging_run(run):
     staging_fd = os.open(current.path.parent, _directory_flags())
     try:
         _rename_noreplace(staging_fd, current.path.name, staging_fd, kept)
-        os.fsync(staging_fd)
+        fsync_directory_fd(staging_fd)
     finally:
         os.close(staging_fd)
     return current.path.with_name(kept)
@@ -809,7 +810,7 @@ def _new_private_group(prefix):
             name = f"{safe}-{secrets.token_hex(12)}"
             try:
                 os.mkdir(name, mode=0o700, dir_fd=retry_fd)
-                os.fsync(retry_fd)
+                fsync_directory_fd(retry_fd)
                 return retry_root / name
             except FileExistsError:
                 continue
@@ -844,7 +845,7 @@ def remove_empty_retry_groups():
             except OSError:
                 continue
         if removed:
-            os.fsync(retry_fd)
+            fsync_directory_fd(retry_fd)
     except OSError:
         pass
     finally:
@@ -1177,7 +1178,7 @@ def _write_manifest_payload(group, value):
         directory_fd = os.open(group, _directory_flags())
         write_new_at(directory_fd, temporary, payload)
         _rename_noreplace(directory_fd, temporary, directory_fd, _MANIFEST)
-        os.fsync(directory_fd)
+        fsync_directory_fd(directory_fd)
         return True
     except OSError:
         if directory_fd is not None:
@@ -1714,7 +1715,7 @@ def retire_spent_staging_group(reference, expected_owner):
         if os.listdir(chain[-1]):
             return False
         os.rmdir(group.name, dir_fd=chain[-2])
-        os.fsync(chain[-2])
+        fsync_directory_fd(chain[-2])
         return True
     except (OSError, TypeError, ValueError, RecursionError):
         return False
@@ -1998,7 +1999,7 @@ def discard_group_unchecked(group) -> bool:
         # Rooted at the retry directory's own descriptor, so the name cannot be
         # walked out of it, and rmtree refuses to follow a symlinked entry.
         shutil.rmtree(name, dir_fd=retry_fd)
-        os.fsync(retry_fd)
+        fsync_directory_fd(retry_fd)
         return True
     except OSError:
         return False

@@ -23,7 +23,12 @@ from qobuz_librarian.integrations.beets import (
     _ownership_identity,
     _ownership_relative_parts,
 )
-from qobuz_librarian.safefile import named_entry_matches, named_entry_missing, rename_noreplace
+from qobuz_librarian.safefile import (
+    fsync_directory_fd,
+    named_entry_matches,
+    named_entry_missing,
+    rename_noreplace,
+)
 
 _STATE_ATTRIBUTE = "_qobuz_librarian_art_guard"
 _MANIFEST_FD_ENV = "QOBUZ_LIBRARIAN_OWNERSHIP_FD"
@@ -472,7 +477,7 @@ def _remove_exact_file(parent_fd, name, held_fd):
         return False
     try:
         os.unlink(name, dir_fd=parent_fd)
-        os.fsync(parent_fd)
+        fsync_directory_fd(parent_fd)
     except OSError:
         return False
     return True
@@ -898,7 +903,7 @@ class QobuzArtGuardPlugin(BeetsPlugin):
                 directory=False,
             ):
                 raise OSError("published artwork changed")
-            os.fsync(state["parent_fd"])
+            fsync_directory_fd(state["parent_fd"])
             destination_fd = os.dup(temporary_fd)
             if not _parent_still_held(state):
                 raise OSError("artwork destination changed during publication")

@@ -1,6 +1,7 @@
 """Shared downsample scan state."""
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -175,11 +176,17 @@ def refresh_for_artists(
     scan_artist: Callable[[Path], list[DownsampleCandidate]] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_artist: Callable[[Path, list[DownsampleCandidate], Exception | None, int, int], None] | None = None,
+    workers: int = 1,
+    pool_kwargs: dict | None = None,
     persist: bool = True,
     skip_unchanged: bool = False,
     discovery_errors: dict[str, str] | None = None,
+    known_fingerprints: dict[str, str] | None = None,
 ):
-    """Refresh downsample candidates for ``artists`` and persist the result."""
+    """Refresh downsample candidates for ``artists`` and persist the result.
+    ``known_fingerprints`` are ones this refresh already took, reused instead
+    of reading the same folders again; with ``workers`` above one the scans
+    overlap in a thread pool, like the upgrade refresh does."""
     refresh_started_at = time.time()
     refresh_started_revision = generation_state.revision()
     if scan_artist is None:
@@ -196,35 +203,76 @@ def refresh_for_artists(
     # Keeping or bringing back a hi-res album is a filter over the saved
     # candidates, not a reason to re-read every artist's files.
     can_reuse = skip_unchanged and previous.get("complete")
+    to_scan: list[Path] = []
+    reused: list[tuple[Path, list[DownsampleCandidate]]] = []
+    fingerprint_failures: list[tuple[Path, Exception]] = []
 
-    for idx, artist_dir in enumerate(artist_list, 1):
-        if cancel_check is not None and cancel_check():
-            complete = False
-            break
-        error = None
-        filtered: list[DownsampleCandidate] = []
+    for artist_dir in artist_list:
         try:
-            fingerprint = artist_fingerprint(artist_dir)
-            fingerprints[artist_dir.name] = fingerprint
-            if can_reuse and (previous.get("fingerprints") or {}).get(artist_dir.name) == fingerprint:
-                found = _store.candidates_for_artist(previous, artist_dir.name)
-                candidates.extend(found)
-                filtered = visible_of(found, hidden)
-                artists_scanned.append(artist_dir.name)
-                if on_artist is not None:
-                    on_artist(artist_dir, filtered, error, idx, total)
-                continue
-            found = list(scan_artist(artist_dir))
-            candidates.extend(found)
-            filtered = visible_of(found, hidden)
-            artists_scanned.append(artist_dir.name)
+            fingerprint = ((known_fingerprints or {}).get(artist_dir.name)
+                           or artist_fingerprint(artist_dir))
         except Exception as exc:
-            error = exc
-            errors[artist_dir.name] = str(exc)
+            fingerprint_failures.append((artist_dir, exc))
+            continue
+        fingerprints[artist_dir.name] = fingerprint
+        if can_reuse and (previous.get("fingerprints") or {}).get(artist_dir.name) == fingerprint:
+            reused.append((
+                artist_dir,
+                _store.candidates_for_artist(previous, artist_dir.name),
+            ))
+        else:
+            to_scan.append(artist_dir)
+
+    def _handle(artist_dir, found, error, done):
+        nonlocal complete
+        filtered: list[DownsampleCandidate] = []
+        if error is None:
+            found_list = list(found)
+            candidates.extend(found_list)
+            filtered = visible_of(found_list, hidden)
+        else:
+            errors[artist_dir.name] = str(error)
             complete = False
-            artists_scanned.append(artist_dir.name)
+        artists_scanned.append(artist_dir.name)
         if on_artist is not None:
-            on_artist(artist_dir, filtered, error, idx, total)
+            on_artist(artist_dir, filtered, error, done, total)
+
+    done_count = 0
+    for artist_dir, error in fingerprint_failures:
+        done_count += 1
+        _handle(artist_dir, [], error, done_count)
+    for artist_dir, existing in reused:
+        done_count += 1
+        _handle(artist_dir, existing, None, done_count)
+
+    if workers <= 1 or len(to_scan) <= 1:
+        for artist_dir in to_scan:
+            if cancel_check is not None and cancel_check():
+                complete = False
+                break
+            done_count += 1
+            try:
+                _handle(artist_dir, scan_artist(artist_dir), None, done_count)
+            except Exception as exc:
+                _handle(artist_dir, [], exc, done_count)
+    else:
+        with ThreadPoolExecutor(max_workers=workers,
+                                thread_name_prefix="downsamplestate",
+                                **(pool_kwargs or {})) as ex:
+            futures = {ex.submit(scan_artist, artist_dir): artist_dir
+                       for artist_dir in to_scan}
+            for fut in as_completed(list(futures)):
+                artist_dir = futures.pop(fut)
+                if cancel_check is not None and cancel_check():
+                    complete = False
+                    for pending in futures:
+                        pending.cancel()
+                    break
+                done_count += 1
+                try:
+                    _handle(artist_dir, fut.result(), None, done_count)
+                except Exception as exc:
+                    _handle(artist_dir, [], exc, done_count)
 
     result = RefreshResult(
         candidates, artists_scanned, errors, complete, fingerprints,

@@ -64,7 +64,7 @@ def _qobuz_tracks_by_isrc(isrc, token):
     return tracks
 
 
-def truncated_tracks_after_download(album_dir, token, tracks=None):
+def truncated_tracks_after_download(album_dir, token, tracks=None, album=None):
     """Re-verify a freshly downloaded album's track lengths against Qobuz and
     return the tracks that came up short. The download already drops files that
     won't decode, so this compares lengths only, and only for the Qobuz
@@ -74,32 +74,92 @@ def truncated_tracks_after_download(album_dir, token, tracks=None):
     empty list so a finished download is never failed by the check. AuthLost /
     QobuzUnavailable propagate, though: an expired token or an outage means
     the lengths weren't actually verified, so a caller must be able to tell
-    that apart from a clean album rather than read it as 'all fine'."""
-    isrcs = {
-        str(track.get("isrc") or "").replace("-", "").upper().strip()
-        for track in tracks or ()
-        if isinstance(track, dict)
-    }
-    if not tracks or "" in isrcs:
-        isrcs = None
+    that apart from a clean album rather than read it as 'all fine'.
+
+    Fast path: when `tracks` is the payload the download itself came from
+    (pass `album` too so track matching keeps the release labels), every
+    duration it needs is already in memory and the comparison runs with zero
+    Qobuz round-trips. Files keep the repair scanner's semantics: only a
+    matched recording is flagged, ISRCs outside the payload are skipped the
+    way `only_isrcs` skips them, and entries carry the same fields minus the
+    held-file receipt (which only matters to callers that refill from them)."""
+    release = {key: (album or {}).get(key)
+               for key in ("id", "title", "version", "artist")}
+    by_isrc = {}
+    for track in tracks or ():
+        if isinstance(track, dict):
+            isrc = catalog._norm_isrc(track.get("isrc"))
+            if isrc:
+                by_isrc.setdefault(isrc, []).append({**track, "album": release})
+    if not by_isrc:
+        try:
+            scan = scan_dir_for_isrc_repairs(
+                album_dir, token, deep=True, decode=False)
+        except (AuthLost, QobuzUnavailable):
+            raise
+        except Exception:
+            return []
+        return scan.get("verified_truncated", [])
+
     try:
-        scan = scan_dir_for_isrc_repairs(
-            album_dir, token, deep=True, only_isrcs=isrcs, decode=False)
-    except (AuthLost, QobuzUnavailable):
-        raise
+        local_tracks = scanner.read_album_dir(Path(album_dir))
     except Exception:
         return []
-    return scan.get("verified_truncated", [])
+
+    short: list[dict] = []
+    for local in local_tracks:
+        isrc = catalog._norm_isrc(local.get("isrc"))
+        if not isrc:
+            continue
+        hits = by_isrc.get(isrc)
+        if not hits:
+            # Not part of what was (re)downloaded; only_isrcs skips these too.
+            continue
+        try:
+            flen = float(local.get("length") or 0)
+        except (TypeError, ValueError):
+            flen = 0.0
+        if flen <= 0:
+            continue
+        # Same recording rules as the repair scanner: an ISRC can name another
+        # cut, and only a title/edition match proves the gap means something.
+        matched = _matching_repair_track(
+            {**local, "artists": [local["albumartist"]]
+             if local.get("albumartist") else []},
+            hits, Path(album_dir))
+        if matched is None:
+            continue
+        try:
+            qdur = float(matched.get("duration") or 0)
+        except (TypeError, ValueError):
+            qdur = 0.0
+        loss = qdur - flen
+        # The truncation gate documented at the top of this module.
+        if loss > 30.0 and (flen < qdur * 0.85 or loss > 60.0):
+            short.append({
+                "path": local.get("path"),
+                "file_length": flen,
+                "qobuz_track": matched,
+                "qobuz_duration": qdur,
+                "isrc": isrc,
+                "title": matched.get("title") or local.get("title"),
+                "track_number": (matched.get("track_number")
+                                 or local.get("tracknumber") or 0),
+                "local_title": local.get("title"),
+                "local_track_number": local.get("tracknumber") or 0,
+            })
+    return short
 
 
-def warn_if_download_truncated(album_dir, token, label, tracks=None):
+def warn_if_download_truncated(album_dir, token, label, tracks=None, album=None):
     """Run the post-download truncation recheck and log a Repair nudge for any
     track shorter than its real Qobuz recording. Advisory only: it never alters
     or fails the download. A clean run logs nothing; a lost token or a Qobuz
     outage says so plainly (so an unverified album isn't mistaken for a clean
     one) instead of silently reporting nothing. Returns the short-track list."""
     try:
-        short = truncated_tracks_after_download(album_dir, token, tracks)
+        short = truncated_tracks_after_download(
+            album_dir, token, tracks, album=album)
     except (AuthLost, QobuzUnavailable):
         log.info(fmt(C.YELLOW,
             f"  ⚠  {label or 'this album'} imported, but its track lengths "
