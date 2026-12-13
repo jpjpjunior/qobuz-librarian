@@ -24,8 +24,8 @@ from qobuz_librarian.safefile import (
     delete_tree_verified,
     delete_verified,
     fsync_dir,
-    fsync_dirs,
     fsync_directory_fd,
+    fsync_dirs,
     snapshot_tree,
     write_new_at,
 )
