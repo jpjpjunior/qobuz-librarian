@@ -6,14 +6,10 @@ FROM python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916
 
 # git: for the pinned streamrip install (git+https). build-essential: some
 # transitive deps compile C extensions if no wheel is available. nodejs/npm:
-# Tailwind CLI for the production CSS bundle.
-RUN apt-get update && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends \
-        git \
-        build-essential \
-        nodejs \
-        npm \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ffmpeg flac gosu procps curl libchromaprint-tools \
+ && rm -rf /var/lib/apt/lists/*
 
 ENV VIRTUAL_ENV=/opt/venv
 RUN python -m venv "$VIRTUAL_ENV"
